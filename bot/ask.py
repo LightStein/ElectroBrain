@@ -107,7 +107,15 @@ MAX_CHUNKS_PER_DOC = int(os.environ.get("ASK_MAX_CHUNKS_PER_DOC", "6"))
 # meta.json; weighting them equally is what let reference lists outrank real
 # clauses.
 QUESTION_TERM_WEIGHT = 3.0
-EXPANDED_TERM_WEIGHT = 1.0
+# Measured, not chosen: at 1.0 a question's 3 own words (weight 9 in total)
+# were outvoted by ~21 keyword terms pulled from meta.json (weight 21), and
+# the chunk holding the answer fell out of the budget entirely. The
+# switch-height question returned "not found" while ПУЭ and СП 256 both
+# contained the rule. Dropping this to 0.3 took recall from 4/6 to 5/6 on
+# known-answer questions and keeps every RU/EN keyword available - which
+# matters, because those aligned pairs are what let a Russian question reach
+# an English document. Re-measure with ops/recall.py if the corpus changes.
+EXPANDED_TERM_WEIGHT = 0.3
 # An acronym or standard designation in the question is close to a filter:
 # if the user says TN-C or IP44, chunks containing it are almost certainly
 # the right ones.
