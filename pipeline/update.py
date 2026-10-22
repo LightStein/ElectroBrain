@@ -436,11 +436,25 @@ def clause_key(num):
 
 def to_markdown(text, title):
     pages = PAGE_RE.split(text)
+    # PAGE_RE has one capture group, so split yields [pre, num, body, num, ...]
+    numbers = pages[1::2] if len(pages) > 1 else []
     bodies = pages[2::2] if len(pages) > 1 else pages
     bodies = [strip_page_number(b) for b in bodies]
     junk = page_furniture(bodies) if len(bodies) > 2 else set()
 
-    text = "\n".join(bodies)
+    # Carry the page number into the Markdown as a comment. A revisor opening a
+    # 500-page PDF needs the page, not just the clause - that is the difference
+    # between seconds and minutes at his desk. The extractor already knew it and
+    # this function used to discard it on the join below.
+    #
+    # A comment rather than visible text: it survives the line loop untouched
+    # (matching neither SECTION_RE nor CLAUSE_RE), stays out of the prose so it
+    # cannot be quoted back as part of a clause, and ask.py turns it into one
+    # "страница N" line per chunk.
+    if numbers and len(numbers) == len(bodies):
+        text = "\n".join("<!--p%s-->\n%s" % (n, b) for n, b in zip(numbers, bodies))
+    else:
+        text = "\n".join(bodies)
     text = HYPHEN_RE.sub(r"\1\2", text)
 
     out, blank, last = [f"# {title}", ""], False, None

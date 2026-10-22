@@ -3,7 +3,7 @@
  "projects": [
   {
    "name": "electrobrain",
-   "chatId": -5429186226,
+   "chatId": -1004484551855,
    "socket": "/run/claude-bridge/electrobrain-bridge.sock",
    "_staging_note": "true = queue uploads until the next text message, so \"here are 3 PDFs\" + \"index these\" arrives as one turn",
    "staging": true,
@@ -11,7 +11,7 @@
     "container": "/app/uploads",
     "host": "/home/anri/LLM_setup_for_george/uploads"
    },
-   "_chat_note": "basic group; if Telegram upgrades it to a supergroup the id becomes -100... and must be updated here"
+   "_chat_note": "supergroup. Promoting the bot to admin upgraded the group from a basic one and CHANGED this id (-5429186226 -> -1004484551855). The new id is not derivable from the old; it came from the sendMessage error parameters.migrate_to_chat_id."
   }
  ]
 }

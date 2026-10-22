@@ -338,29 +338,53 @@ def route_lexical(question, metas, max_docs=12, expanded=None):
 HEADING_RE = re.compile(r"^#{1,4}\s", re.M)
 
 
+# Page markers planted by the pipeline. They are HTML comments so they never
+# read as prose, and they are removed from every chunk before the model sees
+# it - replaced by a single "страница N" line, which is what a citation needs.
+PAGE_MARK_RE = re.compile(r"<!--p(\d+)-->\n?")
+
+
+def _page_label(seg, carried):
+    """The page a chunk starts on: its own first marker, else the one in force."""
+    m = PAGE_MARK_RE.search(seg)
+    return (m.group(1) if m else carried)
+
+
 def split_chunks(text, max_chars=CHUNK_CHARS):
     """Split a Markdown doc into heading-delimited chunks; oversized chunks are
-    split again on blank lines."""
+    split again on blank lines. Each chunk is labelled with its page."""
     positions = [m.start() for m in HEADING_RE.finditer(text)] or [0]
     if positions[0] != 0:
         positions.insert(0, 0)
     positions.append(len(text))
     chunks = []
+    carried = None          # last page seen, for chunks with no marker of their own
+
+    def emit(seg):
+        nonlocal carried
+        page = _page_label(seg, carried)
+        if page:
+            carried = page
+        body = PAGE_MARK_RE.sub("", seg).strip()
+        if not body:
+            return
+        chunks.append(("страница %s\n%s" % (page, body)) if page else body)
+
     for a, b in zip(positions, positions[1:]):
         seg = text[a:b].strip()
         if not seg:
             continue
         if len(seg) <= max_chars:
-            chunks.append(seg)
+            emit(seg)
         else:
             buf = ""
             for para in seg.split("\n\n"):
                 if len(buf) + len(para) > max_chars and buf:
-                    chunks.append(buf.strip())
+                    emit(buf)
                     buf = ""
                 buf += para + "\n\n"
             if buf.strip():
-                chunks.append(buf.strip())
+                emit(buf)
     return chunks
 
 
