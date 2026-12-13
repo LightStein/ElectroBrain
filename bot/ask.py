@@ -45,6 +45,7 @@ Configuration via environment (all optional):
 import argparse
 import base64
 import datetime
+import shutil
 import json
 import math
 import os
@@ -849,11 +850,16 @@ def found_sources(chunks, titles):
 
 
 DOC_EXTS = {".pdf", ".docx", ".doc", ".odt", ".xodt"}
+ARCHIVE_EXTS = {".zip"}
 ATTACH_RE = re.compile(r"\[(?:File|Image) attached:\s*([^\]]+?)(?:\s*\(([^)]*)\))?\]")
+# A zip arrives from a chat, so it is untrusted input: these are the limits
+# that stop one file filling the disk or writing outside the corpus.
+ZIP_MAX_MEMBERS = 500
+ZIP_MAX_TOTAL_BYTES = 2 * 1024 ** 3      # 2 GB uncompressed across the archive
 
 
 def attached_documents(question):
-    """Standards documents George sent to the chat, as (path, display name).
+    """Documents sent to the chat, as (path, display name).
 
     The bot downloads an upload into its container and passes the HOST path in
     the prompt text, so the bridge - which runs on the host - can open it
@@ -863,9 +869,52 @@ def attached_documents(question):
     out = []
     for path, name in ATTACH_RE.findall(question):
         path = path.strip()
-        if os.path.splitext(path)[1].lower() in DOC_EXTS and os.path.isfile(path):
+        ext = os.path.splitext(path)[1].lower()
+        if ext in DOC_EXTS | ARCHIVE_EXTS and os.path.isfile(path):
             out.append((path, (name or os.path.basename(path)).strip()))
     return out
+
+
+def unpack_archive(path, dest_dir):
+    """Documents out of a zip, into the corpus. Returns (added, skipped, error).
+
+    A zip from a chat is untrusted, so this never uses extractall():
+
+      * member names are reduced to their basename, so "../../.ssh/authorized_keys"
+        becomes "authorized_keys" and lands in the corpus like anything else -
+        the zip-slip write outside the target directory cannot happen;
+      * only members whose extension is a document type are taken, so an archive
+        of a project folder contributes its standards and ignores the rest;
+      * the declared uncompressed size is summed BEFORE extracting, so a zip
+        bomb is refused rather than discovered when the disk fills.
+    """
+    import zipfile
+
+    added, skipped = [], []
+    try:
+        with zipfile.ZipFile(path) as z:
+            members = [m for m in z.infolist() if not m.is_dir()]
+            if len(members) > ZIP_MAX_MEMBERS:
+                return [], [], ("В архиве слишком много файлов (%d). "
+                                "Пришлите архив поменьше." % len(members))
+            total = sum(m.file_size for m in members)
+            if total > ZIP_MAX_TOTAL_BYTES:
+                return [], [], ("Архив слишком большой в распакованном виде "
+                                "(%.1f ГБ)." % (total / 1024 ** 3))
+            for m in members:
+                # basename only: defeats both absolute paths and ".." traversal
+                base = os.path.basename(m.filename.replace("\\", "/"))
+                if not base or os.path.splitext(base)[1].lower() not in DOC_EXTS:
+                    if base:
+                        skipped.append(base)
+                    continue
+                safe = re.sub(r"[\\/:*?\"<>|]", "_", base)
+                with z.open(m) as src, open(os.path.join(dest_dir, safe), "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                added.append(safe)
+    except (zipfile.BadZipFile, OSError) as e:
+        return [], [], "Не смог открыть архив: %s" % e
+    return added, skipped, None
 
 
 def ingest_documents(docs):
@@ -875,13 +924,20 @@ def ingest_documents(docs):
     double-clicking a .bat. Sending it to the chat he already asks questions in
     is one less thing to explain, and it is the same path the questions take.
     """
-    import shutil
     import subprocess
 
     raw = os.environ.get("STANDARDS_RAW", os.path.join(ROOT, "corpus"))
     os.makedirs(raw, exist_ok=True)
-    added = []
+    added, skipped = [], []
     for path, name in docs:
+        if os.path.splitext(path)[1].lower() in ARCHIVE_EXTS:
+            progress("📦 Распаковываю «%s»…" % name)
+            got, miss, err = unpack_archive(path, raw)
+            if err:
+                return err
+            added.extend(got)
+            skipped.extend(miss)
+            continue
         safe = re.sub(r"[\\/:*?\"<>|]", "_", name) or os.path.basename(path)
         dest = os.path.join(raw, safe)
         try:
@@ -895,6 +951,12 @@ def ingest_documents(docs):
             return ("Не смог прочитать файл «%s»: %s\n"
                     "Перешли его ещё раз или напиши Анри." % (name, e))
     if not added:
+        if skipped:
+            # An archive with nothing indexable in it: say so, and say what was
+            # in it, rather than a bare "nothing to add" he cannot act on.
+            return ("В архиве нет документов, которые я понимаю "
+                    "(PDF, DOC, DOCX, ODT). Пропустил: %s"
+                    % ", ".join(skipped[:10]))
         return "Не нашёл, что добавить."
 
     progress("📥 Добавляю %d док. в базу — это займёт минуту…" % len(added))
@@ -910,8 +972,14 @@ def ingest_documents(docs):
         return ("Файл сохранил, но не смог построить индекс. "
                 "Напиши Анри — он посмотрит.\n\n" + ", ".join(added))
     total = len(os.listdir(DOCS_DIR)) if os.path.isdir(DOCS_DIR) else 0
-    return ("Готово. Добавил:\n• " + "\n• ".join(added)
-            + "\n\nВсего документов в базе: %d. Можно спрашивать." % total)
+    msg = ("Готово. Добавил:\n• " + "\n• ".join(added[:25]))
+    if len(added) > 25:
+        msg += "\n…и ещё %d" % (len(added) - 25)
+    if skipped:
+        msg += "\n\nПропустил (не документы): %s" % ", ".join(skipped[:8])
+        if len(skipped) > 8:
+            msg += " и ещё %d" % (len(skipped) - 8)
+    return msg + "\n\nВсего документов в базе: %d. Можно спрашивать." % total
 
 
 def main():
