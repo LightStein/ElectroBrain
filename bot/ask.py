@@ -128,7 +128,12 @@ MAX_CHUNKS = int(os.environ.get("ASK_MAX_CHUNKS", "40"))
 REFLIST_RE = re.compile(r"(ГОСТ|МЭК|ИСО|IEC|ISO|СП|СНиП|EN)\s*[Р\s]*[\d.\-]{3,}", re.I)
 
 # A source line: the 📄 marker, or an explicit clause reference.
-CITATION_RE = re.compile(r"📄|\bп\.\s*\d|\bпункт\s*\d", re.I)
+# A source line, in any of the three languages the corpus uses. An English
+# document citing "clause 5.2" used to fail this guard and have its answer
+# suppressed - the corpus is bilingual, the guard was not.
+CITATION_RE = re.compile(
+    r"📄|\bп\.\s*\d|\bпункт\s*\d|\bcl(?:ause)?\.?\s*\d"
+    r"|\bsec(?:tion)?\.?\s*\d|§\s*\d|პუნქტ\S*\s*\d", re.I)
 # The verbatim clause the answer claims to be quoting.
 QUOTE_RE = re.compile(r"«([^»]{8,})»")
 
@@ -187,6 +192,12 @@ STOPWORDS = {
     "который", "должен", "должна", "должно", "нужно", "надо", "можно",
     "быть", "если", "или", "для", "при", "над", "под", "это", "как",
     "что", "где", "когда", "почему", "сколько", "ставить", "делать",
+    # English - the corpus is bilingual and these otherwise become terms
+    "what", "which", "where", "when", "how", "why", "must", "shall",
+    "should", "the", "and", "for", "with", "from", "that", "this",
+    "are", "was", "were", "has", "have", "can", "may", "its", "be",
+    # Georgian function words
+    "არის", "უნდა", "რომ", "როგორ", "რა", "სად", "რომელი",
     "what", "which", "the", "and", "for", "with", "from", "should", "must",
 }
 
@@ -211,7 +222,12 @@ def norm_token(w):
 # retrieval carrying only the word "система" - which matches every document
 # in an electrical corpus. The most discriminating tokens were the ones
 # being thrown away.
-TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+(?:[-.][A-Za-zА-Яа-яЁё0-9]+)*")
+# Latin, Cyrillic, Georgian (U+10D0-U+10FF) and digits. Georgian was absent,
+# which did not degrade retrieval for a Georgian document - it made it
+# invisible: every word tokenised to nothing and the document could never be
+# retrieved at all.
+TOKEN_RE = re.compile(
+    r"[A-Za-zА-Яа-яЁё\u10d0-\u10ff0-9]+(?:[-.][A-Za-zА-Яа-яЁё\u10d0-\u10ff0-9]+)*")
 # All-caps Latin/Cyrillic, or anything with a digit or hyphen: acronyms and
 # standard designations. Rare, and therefore worth far more than prose words.
 DESIGNATION_RE = re.compile(r"^(?:[A-ZА-ЯЁ]{2,}(?:[-.][A-ZА-ЯЁ0-9]+)*|.*[\d].*|.*-.*)$")
@@ -398,12 +414,23 @@ def russian_stem(w):
     short prefix collides the inflections that matter ("розето" matches both)
     and also catches some compounding ("труб" reaches "трубопровод").
     """
-    if not re.search(r"[а-яёА-ЯЁ]", w):
+    if re.search(r"[а-яёА-ЯЁ]", w):
+        if len(w) > 6:
+            return w[:6]
+        if len(w) >= 5:
+            return w[:4]
         return w
-    if len(w) > 6:
-        return w[:6]
-    if len(w) >= 5:
-        return w[:4]
+    if re.search(r"[\u10d0-\u10ff]", w):
+        # Georgian is agglutinative and suffix-heavy; a prefix cut is the same
+        # trick that works for Russian, kept conservative because the corpus
+        # has not been measured in this language yet.
+        return w[:6] if len(w) > 6 else w
+    # Latin: English inflects far less, so only the common endings come off.
+    # Without this "conductors" could never match "conductor" - English words
+    # were returned unchanged, i.e. not stemmed at all.
+    for suf in ("ings", "ing", "ies", "ed", "es", "s"):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            return w[: -len(suf)]
     return w
 
 
@@ -755,7 +782,9 @@ CLAUSE_PRESENT_RE = re.compile(r"\b\d+(?:\.\d+){1,3}\b")
 # A clause the answer claims to cite. Only dotted forms are checked: a bare
 # "п. 7" cannot be told apart from an ordinary number in the source text, and
 # a guard that fires on ambiguity gets switched off.
-CLAUSE_CITED_RE = re.compile(r"(?:п\.|пункт|§)\s*(\d+(?:\.\d+){1,3})", re.I)
+CLAUSE_CITED_RE = re.compile(
+    r"(?:п\.|пункт|cl\.|clause|sec\.|section|§|პუნქტ\S*)\s*"
+    r"(\d+(?:\.\d+){1,3})", re.I)
 
 
 def cited_clauses_exist(reply, chunks):

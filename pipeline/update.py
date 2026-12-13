@@ -4,7 +4,7 @@
 Stages per document (recorded in state/manifest.json, safe to re-run anytime):
   scan       hash files, classify PDFs text/scanned/mixed, detect language
   extract    digital PDF -> pymupdf; docx/odt -> pandoc; legacy .doc ->
-             LibreOffice -> pandoc; scanned PDF -> ocrmypdf (tesseract rus+eng)
+             LibreOffice -> pandoc; scanned PDF -> ocrmypdf (tesseract rus+eng+kat)
   markdown   MECHANICAL, no model: strip page furniture and watermarks, join
              hyphenated line breaks, promote clause numbers to headings ->
              index/docs/<id>/full.md, wording left verbatim
@@ -24,7 +24,7 @@ Usage:
   python update.py --skip-claude   stop after extraction/OCR (no cleanup)
   python update.py --limit N       process at most N docs through cleanup
 
-Deps: pip install pymupdf ; ocrmypdf + tesseract (rus+eng) ; pandoc ; claude CLI.
+Deps: pip install pymupdf ; ocrmypdf + tesseract (rus+eng+kat) ; pandoc ; claude CLI.
 """
 
 import argparse
@@ -72,6 +72,9 @@ META_MODEL = os.environ.get("STANDARDS_META_MODEL", "haiku")
 DOC_EXTS = {".pdf", ".docx", ".doc", ".odt", ".xodt"}
 PANDOC_FMT = {".docx": "docx", ".odt": "odt", ".xodt": "odt"}
 TEXT_CHARS_PER_PAGE = 50   # fewer extractable chars than this = image page
+# Tesseract language packs for scanned pages. Needs the matching
+# tesseract-ocr-<lang> packages installed.
+OCR_LANG = os.environ.get("STANDARDS_OCR_LANG", "rus+eng+kat")
 
 
 def find_claude():
@@ -283,11 +286,14 @@ def extract_pdf_text(path):
 
 
 def extract_pdf_ocr(path, doc_id):
-    """OCR via ocrmypdf (tesseract rus+eng), then extract the text layer.
+    """OCR via ocrmypdf, then extract the text layer.
     --redo-ocr handles 'mixed' docs: existing good text is kept."""
     out_pdf = os.path.join(OCRED, doc_id + ".pdf")
     if not os.path.isfile(out_pdf):
-        cmd = ["ocrmypdf", "-l", "rus+eng", "--redo-ocr", "--optimize", "0",
+        # Georgian included: the corpus is Georgian/Russian/English. Tesseract
+        # takes the union and picks per block, so naming all three costs a
+        # little speed and nothing in accuracy. Override with STANDARDS_OCR_LANG.
+        cmd = ["ocrmypdf", "-l", OCR_LANG, "--redo-ocr", "--optimize", "0",
                "--output-type", "pdf", path, out_pdf]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
         if r.returncode not in (0, 10):  # 10 = already has text (with --redo-ocr rare)
