@@ -887,6 +887,41 @@ ZIP_MAX_MEMBERS = 500
 ZIP_MAX_TOTAL_BYTES = 2 * 1024 ** 3      # 2 GB uncompressed across the archive
 
 
+UPLOADS_DIR = os.environ.get("UPLOADS_DIR", os.path.join(ROOT, "uploads"))
+# Words that mean "take the files I just sent", in the three languages the
+# chat uses.
+INGEST_INTENT_RE = re.compile(
+    r"добав|индекс|загруз|разбер|\badd\b|\bindex\b|\bingest\b|დაამატ|ატვირთ", re.I)
+
+
+def pending_uploads():
+    """Files the bot downloaded but never handed to us.
+
+    The shared bot holds staged uploads in memory and restarts itself every
+    hour to pre-empt long-poll stalls. A file sent and not followed by a text
+    message within that hour is forgotten: it stays on disk, the bot no longer
+    mentions it, and nothing explains the silence. That is exactly how a
+    264 MB archive sat unprocessed.
+
+    So the upload directory is the source of truth, not the bot's memory.
+    Anything still here is unfinished business; ingest_documents() moves what
+    it consumes into done/ so this stays idempotent.
+    """
+    out = []
+    try:
+        names = sorted(os.listdir(UPLOADS_DIR))
+    except OSError:
+        return out
+    for n in names:
+        path = os.path.join(UPLOADS_DIR, n)
+        if not os.path.isfile(path):
+            continue
+        if os.path.splitext(n)[1].lower() in DOC_EXTS | ARCHIVE_EXTS:
+            # strip the bot's "<epoch>_" prefix for the name shown in chat
+            out.append((path, re.sub(r"^\d{10,}_", "", n)))
+    return out
+
+
 def attached_documents(question):
     """Documents sent to the chat, as (path, display name).
 
@@ -1041,6 +1076,16 @@ def ingest_documents(docs):
         log("pipeline failed: %s" % (r.stderr or "")[-600:])
         return ("Файл сохранил, но не смог построить индекс. "
                 "Напиши Анри — он посмотрит.\n\n" + ", ".join(added))
+    # Move consumed uploads aside so a later sweep does not redo them.
+    done = os.path.join(UPLOADS_DIR, "done")
+    for path, _name in docs:
+        if os.path.abspath(path).startswith(os.path.abspath(UPLOADS_DIR) + os.sep):
+            try:
+                os.makedirs(done, exist_ok=True)
+                shutil.move(path, os.path.join(done, os.path.basename(path)))
+            except OSError as e:
+                log("could not archive consumed upload %s: %s" % (path, e))
+
     total = len(os.listdir(DOCS_DIR)) if os.path.isdir(DOCS_DIR) else 0
     msg = ("Готово. Добавил:\n• " + "\n• ".join(added[:25]))
     if len(added) > 25:
@@ -1074,6 +1119,12 @@ def main():
     # before routing because there is nothing to retrieve from yet, and the
     # bridge serialises turns, so this cannot race a question mid-reindex.
     docs = attached_documents(question)
+    if not docs and INGEST_INTENT_RE.search(question):
+        # "добавь" with nothing attached: the bot may have forgotten a staged
+        # file across its hourly restart. Look on disk before saying no.
+        docs = pending_uploads()
+        if docs:
+            log("sweeping %d orphaned upload(s)" % len(docs))
     if docs:
         reply = ingest_documents(docs)
         print(reply)
