@@ -162,11 +162,21 @@ def guess_lang(text):
 
 # ------------------------------------------------------------------ scan
 
+# A page counts as image-heavy when a single image covers this much of it.
+# A logo or a signature stamp sits far below; a scanned table, a wiring
+# diagram or a photographed page sits far above. Measured against this corpus:
+# 41 of 60 sampled PDFs carry images, but only the large ones hold content.
+IMAGE_AREA_FRACTION = float(os.environ.get("STANDARDS_IMAGE_FRACTION", "0.2"))
+# ...and carrying less than this much text of its own.
+IMAGE_PAGE_MAX_TEXT = int(os.environ.get("STANDARDS_IMAGE_PAGE_MAX_TEXT", "200"))
+
+
 def classify_pdf(path):
     import fitz  # pymupdf
     doc = fitz.open(path)
     pages = doc.page_count
     text_pages = 0
+    image_pages = 0
     sample = []
     for page in doc:
         t = page.get_text()
@@ -174,14 +184,41 @@ def classify_pdf(path):
             text_pages += 1
             if len(sample) < 3:
                 sample.append(t[:2000])
+        # Does this page carry a picture big enough to hold content? In an
+        # electrical corpus the tables and schematics - cable cross-section by
+        # current, IP rating by zone - are routinely images inside an
+        # otherwise perfectly readable document. Classified "text", such a
+        # document was extracted with get_text() and every one of those tables
+        # was silently dropped.
+        # A page is worth OCR only if it is MOSTLY PICTURE: a content-sized
+        # image and hardly any text of its own. A diagram sitting beside
+        # normal prose does not qualify - measured, re-OCRing one such
+        # document added 1,445 characters to 289,029 (0.5%) for 44 seconds of
+        # work. Across this corpus the strict rule finds 78 pages out of
+        # 9,376, in 26 documents: the pasted-in tables and figures, and
+        # nothing else.
+        if len(t.strip()) < IMAGE_PAGE_MAX_TEXT:
+            try:
+                parea = abs(page.rect.width * page.rect.height) or 1.0
+                for img in page.get_images(full=True):
+                    for r in page.get_image_rects(img[0]):
+                        if abs(r.width * r.height) / parea >= IMAGE_AREA_FRACTION:
+                            image_pages += 1
+                            raise StopIteration
+            except StopIteration:
+                pass
+            except Exception:
+                pass
     doc.close()
     if pages == 0:
         kind = "empty"
-    elif text_pages >= pages * 0.9:
-        kind = "text"
     elif text_pages <= pages * 0.1:
         kind = "scanned"
+    elif text_pages >= pages * 0.9 and not image_pages:
+        kind = "text"
     else:
+        # Has a text layer AND content-sized images: OCR with --redo-ocr keeps
+        # the good text and adds what is only in the pictures.
         kind = "mixed"
     return kind, pages, guess_lang("\n".join(sample))
 
@@ -258,6 +295,9 @@ def stage_extract(m):
         try:
             if r["kind"] == "office":
                 text = extract_doc(src, r["doc_id"])
+                # Pictures pasted into a Word file hold tables and schematics
+                # that pandoc cannot see; OCR them and append.
+                text += ocr_embedded_images(src, r["doc_id"])
             elif r["kind"] == "text":
                 text = extract_pdf_text(src)
             else:  # scanned / mixed
@@ -367,6 +407,86 @@ def extract_doc(path, doc_id):
     from docx import Document  # pip install python-docx
     d = Document(path)
     return "\n\n".join(p.text for p in d.paragraphs)
+
+
+# OCR of a line drawing returns confident-looking rubbish: measured on this
+# corpus, 25 embedded images yielded a mean character confidence of 30-55 and
+# text like "4 om 22 0 thm". Length alone cannot tell that from a real table,
+# and letting it through would be worse than dropping it - the rubbish would
+# sit in the index, be retrieved, and be quotable, with quote-grounding
+# powerless because the nonsense genuinely is in the chunk.
+#
+# So the bar is tesseract's own confidence. On this corpus nothing clears it,
+# which is the correct outcome; a photographed TABLE in some future upload
+# would.
+OCR_MIN_CONFIDENCE = float(os.environ.get("STANDARDS_OCR_MIN_CONF", "70"))
+OCR_MIN_WORDS = int(os.environ.get("STANDARDS_OCR_MIN_WORDS", "15"))
+
+
+def ocr_image_if_confident(tess, img):
+    """OCR one image, returning text only if tesseract is actually sure."""
+    r = subprocess.run([tess, img, "stdout", "-l", OCR_LANG, "tsv"],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=300)
+    words, confs = [], []
+    for line in (r.stdout or "").splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) >= 12 and parts[11].strip():
+            try:
+                c = float(parts[10])
+            except ValueError:
+                continue
+            if c >= 0:
+                confs.append(c)
+                words.append(parts[11])
+    if len(words) < OCR_MIN_WORDS:
+        return ""
+    if sum(confs) / len(confs) < OCR_MIN_CONFIDENCE:
+        return ""
+    return " ".join(words)
+
+
+def ocr_embedded_images(path, doc_id):
+    """Read the pictures inside a Word/ODT file.
+
+    pandoc extracts text and drops images, which in this corpus means losing
+    content: half the Word documents carry pictures, 343 of them, and in a
+    standards library a picture is usually a table or a schematic that was
+    pasted in rather than typed. The text around it reads fine, so nothing
+    looks wrong - the table simply is not there to be found.
+
+    Office formats are zip containers, so the images come out without any
+    conversion tool. Each is OCR'd on its own; the results are appended under
+    a marker so a reader can see where they came from.
+    """
+    tess = shutil.which("tesseract")
+    if not tess:
+        return ""
+    try:
+        import zipfile
+        with zipfile.ZipFile(path) as z:
+            media = [n for n in z.namelist()
+                     if n.lower().startswith(("word/media/", "media/", "pictures/"))
+                     and os.path.splitext(n)[1].lower()
+                     in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")]
+            if not media:
+                return ""
+            out, tmp = [], os.path.join(WORK, "imgocr", doc_id)
+            os.makedirs(tmp, exist_ok=True)
+            for i, n in enumerate(sorted(media)):
+                img = os.path.join(tmp, "%03d%s" % (i, os.path.splitext(n)[1].lower()))
+                with z.open(n) as src, open(img, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                txt = ocr_image_if_confident(tess, img)
+                if txt:
+                    out.append("\n\n[[image %d]]\n%s" % (i + 1, txt))
+            if out:
+                log("image ocr: %s -> %d of %d images carried text"
+                    % (doc_id, len(out), len(media)))
+            return "".join(out)
+    except Exception as e:
+        log("image ocr failed for %s: %s" % (doc_id, e))
+        return ""
 
 
 
