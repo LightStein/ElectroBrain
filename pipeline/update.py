@@ -297,7 +297,21 @@ def extract_pdf_ocr(path, doc_id):
                "--output-type", "pdf", path, out_pdf]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
         if r.returncode not in (0, 10):  # 10 = already has text (with --redo-ocr rare)
-            raise RuntimeError(f"ocrmypdf exit {r.returncode}: {(r.stderr or '')[-400:]}")
+            # OCR failing must not cost us the document. Four lightning-
+            # protection PDFs in this corpus carry a malformed MediaBox, which
+            # crashes ocrmypdf with an IndexError deep in its page analysis -
+            # yet pymupdf reads thousands of characters from their existing
+            # text layer. Dropping a readable document because the OCR step
+            # choked is the wrong trade: take whatever text is already there
+            # and record that the scan was not improved.
+            tail = (r.stderr or "").strip().splitlines()
+            why = tail[-1][:160] if tail else "exit %d" % r.returncode
+            log(f"ocr failed for {doc_id} ({why}); falling back to the text layer")
+            text = extract_pdf_text(path)
+            if text.strip():
+                return text
+            raise RuntimeError(
+                f"ocrmypdf exit {r.returncode} and no text layer to fall back on: {why}")
     return extract_pdf_text(out_pdf)
 
 
