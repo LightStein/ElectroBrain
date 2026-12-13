@@ -300,6 +300,14 @@ def stage_extract(m):
                 text += ocr_embedded_images(src, r["doc_id"])
             elif r["kind"] == "text":
                 text = extract_pdf_text(src)
+                if looks_unspaced(text):
+                    log(f"{r['doc_id']}: text layer has no word boundaries; "
+                        f"re-OCR from the page image")
+                    try:
+                        text = extract_pdf_forced_ocr(src, r["doc_id"])
+                    except Exception as e:
+                        log(f"forced OCR failed for {r['doc_id']}: {e}; "
+                            f"keeping the unspaced text")
             else:  # scanned / mixed
                 text = extract_pdf_ocr(src, r["doc_id"])
             with open(out, "w", encoding="utf-8") as f:
@@ -324,6 +332,41 @@ def extract_pdf_text(path):
     doc.close()
     return "".join(parts)
 
+
+# Some PDFs store text with no space characters at all - the words are only
+# separated visually, by glyph position. Georgian fonts do this often; one
+# document in this corpus came out with 11,273 run-together tokens, the
+# longest 110 characters. Every extraction mode pymupdf offers returns the
+# same thing, because the spaces are genuinely not in the file.
+#
+# It is invisible in a spot check and fatal for retrieval: a 110-character
+# blob matches no query word, so that part of the document cannot be found
+# at all. Re-OCR from the rendered page recovers the spacing, because
+# tesseract reads the picture and sees the gaps.
+UNSPACED_TOKEN_LEN = int(os.environ.get("STANDARDS_UNSPACED_LEN", "25"))
+UNSPACED_FRACTION = float(os.environ.get("STANDARDS_UNSPACED_FRACTION", "0.05"))
+LETTER_RUN_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+
+
+def looks_unspaced(text):
+    """Did this document's text layer lose its word boundaries?"""
+    toks = LETTER_RUN_RE.findall(text)
+    if len(toks) < 200:
+        return False
+    long_toks = sum(1 for t in toks if len(t) > UNSPACED_TOKEN_LEN)
+    return long_toks / len(toks) >= UNSPACED_FRACTION
+
+
+def extract_pdf_forced_ocr(path, doc_id):
+    """Rasterise and OCR, discarding the broken text layer entirely."""
+    out_pdf = os.path.join(OCRED, doc_id + ".forced.pdf")
+    if not os.path.isfile(out_pdf):
+        cmd = ["ocrmypdf", "-l", OCR_LANG, "--force-ocr", "--optimize", "0",
+               "--output-type", "pdf", path, out_pdf]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+        if r.returncode not in (0, 10):
+            raise RuntimeError(f"force-ocr exit {r.returncode}")
+    return extract_pdf_text(out_pdf)
 
 def extract_pdf_ocr(path, doc_id):
     """OCR via ocrmypdf, then extract the text layer.
