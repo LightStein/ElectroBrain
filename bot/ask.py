@@ -878,7 +878,7 @@ def found_sources(chunks, titles):
     return "\n".join(out)
 
 
-DOC_EXTS = {".pdf", ".docx", ".doc", ".odt", ".xodt"}
+DOC_EXTS = {".pdf", ".docx", ".doc", ".odt", ".xodt", ".rtf"}
 ARCHIVE_EXTS = {".zip"}
 ATTACH_RE = re.compile(r"\[(?:File|Image) attached:\s*([^\]]+?)(?:\s*\(([^)]*)\))?\]")
 # A zip arrives from a chat, so it is untrusted input: these are the limits
@@ -902,6 +902,44 @@ def attached_documents(question):
         if ext in DOC_EXTS | ARCHIVE_EXTS and os.path.isfile(path):
             out.append((path, (name or os.path.basename(path)).strip()))
     return out
+
+
+def unique_name(dest_dir, name, zf, member):
+    """A name that will not silently overwrite something already there.
+
+    Flattening paths to their basename is what makes zip-slip impossible, but
+    it also means two documents filed under different folders collide. In a
+    real upload three of 160 did, and two of those pairs sat in unrelated
+    topic folders - so overwriting would have thrown away a document without
+    anyone noticing.
+
+    Identical content is a true duplicate and is skipped (None). Different
+    content keeps both, the second suffixed.
+    """
+    dest = os.path.join(dest_dir, name)
+    if not os.path.exists(dest):
+        return name
+    import hashlib
+
+    def digest_file(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        return h.hexdigest()
+
+    h_new = hashlib.sha256()
+    with zf.open(member) as src:
+        for b in iter(lambda: src.read(1 << 20), b""):
+            h_new.update(b)
+    if h_new.hexdigest() == digest_file(dest):
+        return None
+    stem, ext = os.path.splitext(name)
+    for i in range(2, 100):
+        cand = "%s (%d)%s" % (stem, i, ext)
+        if not os.path.exists(os.path.join(dest_dir, cand)):
+            return cand
+    return None
 
 
 def unpack_archive(path, dest_dir):
@@ -937,7 +975,10 @@ def unpack_archive(path, dest_dir):
                     if base:
                         skipped.append(base)
                     continue
-                safe = re.sub(r"[\\/:*?\"<>|]", "_", base)
+                safe = unique_name(dest_dir,
+                                   re.sub(r"[\\/:*?\"<>|]", "_", base), z, m)
+                if safe is None:        # byte-identical copy already present
+                    continue
                 with z.open(m) as src, open(os.path.join(dest_dir, safe), "wb") as dst:
                     shutil.copyfileobj(src, dst)
                 added.append(safe)

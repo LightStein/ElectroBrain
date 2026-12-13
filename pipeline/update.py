@@ -69,8 +69,8 @@ META_MODEL = os.environ.get("STANDARDS_META_MODEL", "haiku")
 
 # .xodt is not a real format - it is an ODT with a typo'd extension, and
 # George's corpus contains one. Identified by magic bytes, handled as odt.
-DOC_EXTS = {".pdf", ".docx", ".doc", ".odt", ".xodt"}
-PANDOC_FMT = {".docx": "docx", ".odt": "odt", ".xodt": "odt"}
+DOC_EXTS = {".pdf", ".docx", ".doc", ".odt", ".xodt", ".rtf"}
+PANDOC_FMT = {".docx": "docx", ".odt": "odt", ".xodt": "odt", ".rtf": "rtf"}
 TEXT_CHARS_PER_PAGE = 50   # fewer extractable chars than this = image page
 # Tesseract language packs for scanned pages. Needs the matching
 # tesseract-ocr-<lang> packages installed.
