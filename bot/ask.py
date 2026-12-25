@@ -50,6 +50,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -67,6 +68,29 @@ ROOT = os.environ.get("STANDARDS_ROOT", os.path.dirname(SCRIPT_DIR))
 #
 # Sending the retrieved chunks instead costs ~20k tokens, which makes the
 # most capable model cheaper than the weakest arrangement we started with.
+# The engine is a CLI, not an API. Both charge a subscription instead of
+# metered credits, which is the point: credits run out mid-question and a
+# revisor gets an error for a reason he cannot see or fix.
+#
+# This is NOT a return to the arrangement that was abandoned earlier. That
+# one cost 195k-1.1M tokens a question because its prompt told the model to
+# find the documents itself with grep. Here retrieval has already happened
+# and the chunks are in the prompt, so the CLI does exactly what the API did
+# - one stateless turn, no tools - for the same handful of tokens.
+#
+# Tried in order; the first that answers wins.
+ENGINE_ORDER = [e.strip() for e in
+                os.environ.get("ASK_ENGINE_ORDER", "agy,claude").split(",") if e.strip()]
+ENGINE_TIMEOUT = float(os.environ.get("ASK_ENGINE_TIMEOUT", "600"))
+AGY_BIN = os.environ.get("ASK_AGY_BIN", "agy")
+AGY_MODEL = os.environ.get("ASK_AGY_MODEL", "gemini-4-neon-medium")
+CLAUDE_BIN = os.environ.get("ASK_CLAUDE_BIN", "claude")
+CLAUDE_MODEL = os.environ.get("ASK_CLAUDE_CLI_MODEL", "claude-opus-5-5")
+# Everything is in the prompt, so the engine has no reason to touch the
+# machine - and a question typed into a chat must never be able to.
+CLAUDE_DISALLOWED = ["Bash", "Read", "Write", "Edit", "Glob", "Grep",
+                     "WebFetch", "WebSearch", "Task", "NotebookEdit"]
+
 API_MODEL = os.environ.get("ASK_API_MODEL", "claude-opus-5-5")
 # Thinking is always on for this model and cannot be disabled; effort is the
 # only depth control and its default is "medium". George's stated priority is
@@ -203,17 +227,22 @@ STOPWORDS = {
 
 
 def norm_token(w):
-    """Crude Russian stemming: drop the inflected tail.
+    """Normalise a token for matching, in whichever language it is.
 
-    A full morphological analyser would be better, but this is a keyword
-    match, not parsing - "заземления"/"заземление"/"заземлению" all need to
-    collide, and cutting the last two characters of a long word does that
-    without a dependency.
+    This used to cut two characters off long Cyrillic words and leave
+    everything else untouched, which meant the relevance guard compared RAW
+    inflected forms in Georgian and English. In an inflected language that is
+    a coin toss: a question asking about "ჰოლში" (in the hall) did not match a
+    clause saying "ჰოლები" (halls), and a correct answer was suppressed as
+    "not about the question".
+
+    It now uses the same stemmer retrieval uses, so the guard agrees with the
+    search that found the chunk in the first place. Being slightly more
+    permissive is the right side to err on: a false rejection costs the reader
+    an answer he should have had, while a citation that is genuinely about
+    something else still shares no stems.
     """
-    w = w.lower().strip("«»\"'(),.;:!?-—")
-    if len(w) > 6 and re.search(r"[а-яё]", w):
-        return w[:-2]
-    return w
+    return russian_stem(w.lower().strip("«»\"'(),.;:!?-—"))
 
 
 # Keeps designations whole: TN-C, TN-C-S, IP44, ГОСТ, 50571.5.52, УЗО.
@@ -421,10 +450,22 @@ def russian_stem(w):
             return w[:4]
         return w
     if re.search(r"[\u10d0-\u10ff]", w):
-        # Georgian is agglutinative and suffix-heavy; a prefix cut is the same
-        # trick that works for Russian, kept conservative because the corpus
-        # has not been measured in this language yet.
-        return w[:6] if len(w) > 6 else w
+        # Georgian marks case and number with SUFFIXES, so a prefix cut is the
+        # wrong tool: it left "ჰოლში" (in the hall, 5 chars) and "კარები"
+        # (doors, 6 chars) untouched, and neither could match the "ჰოლ"/"კარებ"
+        # in the documents. A real question - are second doors in a ground
+        # floor hall prohibited - returned "not found" because of it.
+        # Longest suffix first, so "ებში" is not left as "ებ".
+        for suf in ("ებისთვის", "ებიდან", "ებთან", "ებში", "ებს", "ებით",
+                    "ების", "ები", "ისთვის", "იდან", "თან", "ში", "ზე",
+                    "ის", "ია", "ად", "ით", "ს",
+                    # bare nominative -ი last: it is the commonest ending and
+                    # must only apply once the longer ones have been tried,
+                    # or "ჰოლში" would never reach "ჰოლ".
+                    "ი"):
+            if len(w) > len(suf) + 2 and w.endswith(suf):
+                return w[: -len(suf)]
+        return w[:6] if len(w) > 7 else w
     # Latin: English inflects far less, so only the common endings come off.
     # Without this "conductors" could never match "conductor" - English words
     # were returned unchanged, i.e. not stemmed at all.
@@ -568,82 +609,122 @@ def _image_blocks(question):
     return blocks
 
 
-def answer_claude(question, ctx_chunks, history, titles_by_id):
-    """One stateless call: the chunks we already found, and the question.
+# ------------------------------------------------------------ CLI engines
 
-    The predecessor to this function told the model to find the documents
-    itself with grep, which cost 195k-1.1M input tokens per question - for
-    retrieval stage B had already done and then discarded. Passing the chunks
-    instead is ~20k tokens, so the strongest model now costs less than the
-    weakest arrangement did.
+def _run(cmd, timeout):
+    """Run an engine CLI and return its answer, or raise.
 
-    No tools are given deliberately. Without them there is no agentic loop,
-    so there is no turn-count variance, nothing to cap with --max-turns (which
-    returned an empty answer on 1 of 2 test questions), and no path by which
-    text typed into a Telegram chat can reach a shell.
+    stdin is closed deliberately: with a terminal attached these CLIs wait
+    three seconds for piped input before giving up, on every single question.
     """
-    import anthropic
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout,
+                       stdin=subprocess.DEVNULL)
+    out = (r.stdout or "").strip()
+    if r.returncode != 0 or not out:
+        raise RuntimeError("%s exit %s: %s" % (os.path.basename(cmd[0]),
+                                               r.returncode,
+                                               (r.stderr or "")[-200:].strip()))
+    return out
 
+
+def engine_agy(sys_prompt, user_prompt):
+    """Gemini via the agy CLI. It has no system-prompt flag, so the contract
+    goes at the top of the prompt. --print takes the prompt as its VALUE, so
+    it must come last or it swallows the next flag."""
+    return _run([AGY_BIN, "--model", AGY_MODEL,
+                 "--print", sys_prompt + "\n\n" + user_prompt], ENGINE_TIMEOUT)
+
+
+def engine_claude(sys_prompt, user_prompt):
+    """Claude via the Claude Code CLI, with every tool denied."""
+    cmd = [CLAUDE_BIN, "--print", "--model", CLAUDE_MODEL,
+           "--disallowedTools"] + CLAUDE_DISALLOWED + \
+          ["--append-system-prompt", sys_prompt, "-p", user_prompt]
+    return _run(cmd, ENGINE_TIMEOUT)
+
+
+ENGINES = {"agy": engine_agy, "claude": engine_claude}
+
+
+def run_engine(sys_prompt, user_prompt):
+    """Try each engine in turn. Returns (answer, engine_name).
+
+    A fallback chain rather than one engine because the failure being guarded
+    against is an account problem - a quota, an expiry, a sign-in - which
+    takes out one provider and not the other. George should not see an error
+    that only Anri can fix.
+    """
+    errors = []
+    for name in ENGINE_ORDER:
+        fn = ENGINES.get(name)
+        if not fn:
+            log("unknown engine %r in ASK_ENGINE_ORDER" % name)
+            continue
+        try:
+            t0 = time.time()
+            out = fn(sys_prompt, user_prompt)
+            log("engine %s answered in %.1fs" % (name, time.time() - t0))
+            return out, name
+        except Exception as e:
+            errors.append("%s: %s" % (name, str(e)[:160]))
+            log("engine %s failed: %s" % (name, str(e)[:200]))
+    raise RuntimeError("all engines failed -> " + " | ".join(errors))
+
+
+def answer_claude(question, ctx_chunks, history, titles_by_id):
+    """One stateless turn: the chunks we already found, and the question.
+
+    Its predecessor told the model to find the documents itself with grep,
+    which cost 195k-1.1M input tokens per question for retrieval stage B had
+    already done and discarded. Passing the chunks is a fraction of that, and
+    it is why running this through a CLI subscription is affordable at all.
+
+    No tools are given. Without them there is no agentic loop, so no
+    turn-count variance, nothing to cap, and no path by which text typed into
+    a Telegram chat reaches a shell.
+    """
     try:
         with open(ANSWER_PROMPT_FILE, encoding="utf-8") as f:
             sys_prompt = f.read().strip()
     except OSError:
         sys_prompt = ("Отвечай по-русски, только по приведённым фрагментам "
-                      "стандартов, всегда указывай документ, пункт и точную "
-                      "цитату. Если ответа во фрагментах нет - скажи прямо.")
+                      "стандартов, всегда указывай документ, пункт, страницу "
+                      "и точную цитату. Если ответа нет - скажи прямо.")
 
-    content = []
-    content.extend(_image_blocks(question))
     clean_q = re.sub(r"\[(?:Image|File) attached:[^\]]*\]", "", question).strip()
-    content.append({"type": "text",
-                    "text": "ФРАГМЕНТЫ ДОКУМЕНТОВ:\n%s\n\nВОПРОС: %s"
-                            % (build_context(ctx_chunks, titles_by_id), clean_q)})
-
-    msgs = []
+    parts = []
     for h in history[-3:]:
-        msgs.append({"role": "user", "content": h["q"]})
-        msgs.append({"role": "assistant", "content": h["a"][:800]})
-    msgs.append({"role": "user", "content": content})
+        parts.append("ПРЕДЫДУЩИЙ ВОПРОС: %s\nОТВЕТ: %s" % (h["q"][:300], h["a"][:400]))
+    parts.append("ФРАГМЕНТЫ ДОКУМЕНТОВ:\n%s" % build_context(ctx_chunks, titles_by_id))
+    parts.append("ВОПРОС: %s" % clean_q)
+    user_prompt = "\n\n".join(parts)
 
-    # A user-scoped key (sk-ant-usr-...) belongs to no single workspace, so the
-    # API requires the workspace to be named per request; a workspace-scoped
-    # key carries it already and needs nothing here.
-    headers = {}
-    if API_WORKSPACE_ID:
-        headers["anthropic-workspace-id"] = API_WORKSPACE_ID
-    client = anthropic.Anthropic(timeout=API_TIMEOUT,
-                                 default_headers=headers or None)
-    kwargs = dict(model=API_MODEL, max_tokens=API_MAX_TOKENS, system=sys_prompt,
-                  thinking={"type": "adaptive"},
-                  output_config={"effort": API_EFFORT}, messages=msgs)
-    try:
-        # Server-side fallback: if a safety classifier declines, the API reruns
-        # the request on another model within the same call instead of handing
-        # George an error. Unlikely on published electrical standards, but the
-        # failure it prevents is silent.
-        resp = client.beta.messages.create(
-            betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
-    except anthropic.BadRequestError as e:
-        # If the beta is ever withdrawn, answering still matters more than the
-        # fallback does.
-        log("fallback beta rejected (%s); retrying without it" % str(e)[:120])
-        resp = client.messages.create(**kwargs)
+    images = re.findall(r"\[Image attached:\s*([^\]]+?)\]", question)
+    if images:
+        # The engines run with every tool denied, so they cannot open a file.
+        # Say so rather than answer a photo question from the text alone.
+        log("image attached but the CLI engines cannot read files")
+        return ("Фото я пока прочитать не могу — опиши словами, что на нём, "
+                "и я поищу по документам."), None
 
-    if resp.stop_reason == "refusal":
-        cat = getattr(resp.stop_details, "category", None) if resp.stop_details else None
-        log("refused by safety classifier: %s" % cat)
-        return ("Модель отказалась отвечать на этот вопрос. "
-                "Переформулируй или напиши Анри."), resp.usage
-    text = "".join(b.text for b in resp.content if b.type == "text").strip()
-    if resp.stop_reason == "max_tokens":
-        log("answer truncated at max_tokens")
-    return text, resp.usage
+    text, engine = run_engine(sys_prompt, user_prompt)
+    return text, {"engine": engine}
 
 
 def usage_cost(usage):
-    """Estimated $ for one call. For the log - not a billing record."""
+    """Estimated $ for one call. For the log - not a billing record.
+
+    None once the engine is a CLI: a subscription turn has no per-call price,
+    and inventing one would make the log lie. The engine name is recorded
+    instead, which is the thing worth knowing afterwards.
+    """
+    if not isinstance(usage, dict) and usage is not None and "engine" not in dir(usage):
+        pass
+    if usage is None or isinstance(usage, dict):
+        return None
     rates = PRICES.get(API_MODEL)
-    if not rates or usage is None:
+    if not rates:
         return None
     inp, cached, out = rates
     g = lambda n: getattr(usage, n, 0) or 0
@@ -655,12 +736,13 @@ def usage_cost(usage):
 
 def log_answer(question, reply, usage, doc_ids, verdict):
     """Append-only record so a wrong answer can be found after the fact."""
-    g = lambda n: (getattr(usage, n, 0) or 0) if usage else 0
+    g = lambda n: (getattr(usage, n, 0) or 0) if (usage and not isinstance(usage, dict)) else 0
     row = {
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
         "model": API_MODEL, "effort": API_EFFORT,
         "question": question[:500], "answer": reply[:4000],
         "docs": list(doc_ids)[:12], "verdict": verdict,
+        "engine": (usage or {}).get("engine") if isinstance(usage, dict) else "api",
         "in_tokens": g("input_tokens") + g("cache_read_input_tokens")
                      + g("cache_creation_input_tokens"),
         "out_tokens": g("output_tokens"), "est_usd": usage_cost(usage),
@@ -1029,8 +1111,6 @@ def ingest_documents(docs):
     double-clicking a .bat. Sending it to the chat he already asks questions in
     is one less thing to explain, and it is the same path the questions take.
     """
-    import subprocess
-
     raw = os.environ.get("STANDARDS_RAW", os.path.join(ROOT, "corpus"))
     os.makedirs(raw, exist_ok=True)
     added, skipped = [], []
