@@ -609,6 +609,54 @@ def _image_blocks(question):
     return blocks
 
 
+# ---------------------------------------------------- query expansion (CLI)
+
+EXPAND_ENABLED = os.environ.get("ASK_EXPAND", "1") == "1"
+EXPAND_MODEL = os.environ.get("ASK_EXPAND_MODEL", "gemini-4-neon-low")
+EXPAND_TIMEOUT = float(os.environ.get("ASK_EXPAND_TIMEOUT", "60"))
+EXPAND_MAX_TERMS = int(os.environ.get("ASK_EXPAND_MAX_TERMS", "10"))
+
+EXPAND_PROMPT = """Ты помогаешь искать по нормативным документам (электрика, пожарная безопасность) на русском, английском и грузинском.
+Вопрос пользователя: «%s»
+Выпиши ТОЛЬКО список из 5-10 терминов, которыми этот предмет может называться В ТЕКСТЕ СТАНДАРТА: синонимы, официальные/книжные названия, аббревиатуры, формы слова. По одному в строке, без нумерации, без пояснений."""
+
+
+def expand_query(question):
+    """Ask a model what a standard would CALL the thing being asked about.
+
+    Both of the misses in real use were vocabulary gaps, not missing content:
+    "электрощит" where the document says "электрощитовая", "მეორე კარები"
+    where it says "დამატებითი". Lexical matching cannot cross those and a
+    hand-written synonym list never ends.
+
+    Note this is NOT the query expansion measured and rejected in October.
+    That one poured every document's meta.json keywords into the term set and
+    drowned the question - 21 keyword terms against the question's 3. This
+    expands the QUESTION's own subject, which is a different thing, and the
+    terms come in at EXPANDED_TERM_WEIGHT so they broaden reach without
+    outvoting what was actually asked.
+
+    Measured on the question that failed: relevant chunks 0 -> 4.
+    """
+    if not EXPAND_ENABLED:
+        return []
+    try:
+        out = _run([AGY_BIN, "--model", EXPAND_MODEL,
+                    "--print", EXPAND_PROMPT % question[:400]], EXPAND_TIMEOUT)
+    except Exception as e:
+        # Expansion is an improvement, never a dependency: if it fails the
+        # question is still answered from its own words.
+        log("query expansion unavailable (%s); continuing without it" % str(e)[:120])
+        return []
+    terms = []
+    for line in out.splitlines():
+        t = line.strip(" -*\u2022\t").strip()
+        # a model that starts explaining is producing sentences, not terms
+        if t and 2 < len(t) <= 60 and len(t.split()) <= 5:
+            terms.append(t)
+    return terms[:EXPAND_MAX_TERMS]
+
+
 # ------------------------------------------------------------ CLI engines
 
 def _run(cmd, timeout):
@@ -1221,7 +1269,11 @@ def main():
               "(PDF, DOC, DOCX) — я их добавлю, и можно будет спрашивать.")
         return
 
-    terms, doc_ids = route_lexical(question, load_meta_index())
+    expanded = expand_query(question)
+    if expanded:
+        log("expanded: %s" % expanded)
+        progress("🔎 Ищу синонимы…")
+    terms, doc_ids = route_lexical(question, load_meta_index(), expanded=expanded)
     # The router works from model-written keywords and can name an id that no
     # longer exists; an empty list makes retrieve() scan everything, which is
     # the safe fallback.
