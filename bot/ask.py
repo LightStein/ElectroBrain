@@ -53,6 +53,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("STANDARDS_ROOT", os.path.dirname(SCRIPT_DIR))
@@ -90,6 +91,20 @@ CLAUDE_MODEL = os.environ.get("ASK_CLAUDE_CLI_MODEL", "claude-opus-5-5")
 # machine - and a question typed into a chat must never be able to.
 CLAUDE_DISALLOWED = ["Bash", "Read", "Write", "Edit", "Glob", "Grep",
                      "WebFetch", "WebSearch", "Task", "NotebookEdit"]
+
+# A third engine: a model running on cortex, reached over Tailscale. Not a
+# metered API - it is our own hardware, so it cannot run out of credit
+# mid-question, which is the failure the CLI engines exist to avoid in the
+# first place. Not in ENGINE_ORDER until ops/correctness.py says it earns a
+# place.
+CORTEX_URL = os.environ.get("ASK_CORTEX_URL",
+                            "http://100.100.101.72:8082/v1/chat/completions")
+CORTEX_MODEL = os.environ.get("ASK_CORTEX_MODEL", "qwen4-35b-a3b")
+# Generous: the model loads cold on the first call (10-35s, up to 60s if a
+# different model has to be swapped in) and serves one request at a time,
+# sharing its queue with other users of that box.
+CORTEX_TIMEOUT = float(os.environ.get("ASK_CORTEX_TIMEOUT", "900"))
+CORTEX_MAX_TOKENS = int(os.environ.get("ASK_CORTEX_MAX_TOKENS", "16384"))
 
 API_MODEL = os.environ.get("ASK_API_MODEL", "claude-opus-5-5")
 # Thinking is always on for this model and cannot be disabled; effort is the
@@ -424,7 +439,7 @@ def split_chunks(text, max_chars=CHUNK_CHARS):
             emit(seg)
         else:
             buf = ""
-            for para in seg.split("\n\n"):
+            for para in split_long(seg.split("\n\n"), max_chars):
                 if len(buf) + len(para) > max_chars and buf:
                     emit(buf)
                     buf = ""
@@ -432,6 +447,38 @@ def split_chunks(text, max_chars=CHUNK_CHARS):
             if buf.strip():
                 emit(buf)
     return chunks
+
+
+def split_long(paras, max_chars):
+    """Break paragraphs that are themselves longer than a whole chunk.
+
+    Oversized sections were split on blank lines, which does nothing to a
+    section that has none - dense OCR output and flattened tables routinely
+    do not. The largest chunk in this corpus was 116,941 characters, against
+    a 474-character median: one chunk nearly twice the entire retrieval
+    budget, and far past what an embedding model will accept.
+
+    Split on sentence ends first so a clause stays whole, and only slice
+    blindly when even that leaves something too big.
+    """
+    out = []
+    for para in paras:
+        if len(para) <= max_chars:
+            out.append(para)
+            continue
+        piece = ""
+        for sent in re.split(r"(?<=[.!?;])\s+", para):
+            if len(piece) + len(sent) > max_chars and piece:
+                out.append(piece)
+                piece = ""
+            if len(sent) > max_chars:      # no sentence breaks either
+                for i in range(0, len(sent), max_chars):
+                    out.append(sent[i:i + max_chars])
+                sent = ""
+            piece += sent + " "
+        if piece.strip():
+            out.append(piece)
+    return out
 
 
 def russian_stem(w):
@@ -540,7 +587,7 @@ def retrieve(doc_ids, terms):
 
     scored = []
     for did, chunks in per_doc_chunks.items():
-        for ch in chunks:
+        for ci, ch in enumerate(chunks):
             s = 0.0
             for t, rx, tw in regs:
                 hits = len(rx.findall(ch))
@@ -555,21 +602,21 @@ def retrieve(doc_ids, terms):
                 refs = len(REFLIST_RE.findall(ch))
                 if refs >= 3 and refs * 60 > len(ch):
                     s *= 0.25
-                scored.append((s, did, ch))
+                scored.append((s, did, ci, ch))
     scored.sort(key=lambda x: -x[0])
 
     # Cap per document. Without this the highest-scoring document can take
     # every slot, which is exactly how a correctly-shortlisted document ended
     # up contributing nothing to the answer.
     out, used, per_doc = [], 0, {}
-    for s, did, ch in scored:
+    for s, did, ci, ch in scored:
         if per_doc.get(did, 0) >= MAX_CHUNKS_PER_DOC:
             continue
         if used + len(ch) > MAX_CHUNK_CHARS and out:
             # skip this one, not the rest: a single oversized chunk used to
             # end selection early and drop smaller ones that still fitted
             continue
-        out.append((did, ch))
+        out.append((did, ci, ch))
         per_doc[did] = per_doc.get(did, 0) + 1
         used += len(ch)
         if len(out) >= MAX_CHUNKS:
@@ -609,7 +656,124 @@ def _image_blocks(question):
     return blocks
 
 
+def fuse(question, lexical, budget=MAX_CHUNK_CHARS, per_doc=MAX_CHUNKS_PER_DOC):
+    """Blend word-matching and meaning-matching by rank, not by score.
+
+    Their numbers are not comparable - one is a tf-idf sum, the other a
+    cosine - so reciprocal-rank fusion is used: each method contributes
+    1/(k+rank), and a chunk both methods like outranks one that only a single
+    method loves. That matters here because lexical is the half that nails an
+    exact clause number, and dense is the half that knows "электрощит" and
+    "электрощитовая" are the same subject.
+    """
+    ranks = {}
+    for r, (did, ci, _ch) in enumerate(lexical, 1):
+        ranks[(did, ci)] = ranks.get((did, ci), 0.0) + 1.0 / (RRF_K + r)
+    for r, (did, ci, _sim) in enumerate(dense_search(question), 1):
+        ranks[(did, ci)] = ranks.get((did, ci), 0.0) + 1.0 / (RRF_K + r)
+    if len(ranks) == len(lexical):          # dense contributed nothing
+        return [(d, c) for d, _i, c in lexical]
+
+    have = {(d, i): c for d, i, c in lexical}
+    order = sorted(ranks, key=lambda k: -ranks[k])
+    out, used, per = [], 0, {}
+    for did, ci in order:
+        text = have.get((did, ci))
+        if text is None:                    # a dense-only hit: fetch its text
+            try:
+                with open(os.path.join(DOCS_DIR, did, "full.md"), encoding="utf-8") as f:
+                    cs = split_chunks(f.read())
+                text = cs[ci] if ci < len(cs) else None
+            except OSError:
+                text = None
+        if not text:
+            continue
+        if per.get(did, 0) >= per_doc or used + len(text) > budget:
+            continue
+        out.append((did, text))
+        per[did] = per.get(did, 0) + 1
+        used += len(text)
+        if len(out) >= MAX_CHUNKS:
+            break
+    return out
+
+
+# ------------------------------------------------------------ dense search
+
+DENSE_DIR = os.environ.get("ASK_DENSE_DIR", os.path.join(ROOT, "index", "dense"))
+DENSE_ENABLED = os.environ.get("ASK_DENSE", "1") == "1"
+DENSE_TOP = int(os.environ.get("ASK_DENSE_TOP", "40"))
+# Reciprocal-rank fusion constant. 60 is the usual choice: it keeps a result
+# ranked 1st by one method ahead of one ranked 5th by both, without letting
+# either method's absolute scores - which are not comparable - decide.
+RRF_K = float(os.environ.get("ASK_RRF_K", "60"))
+
+_dense_cache = {}
+
+
+def dense_load():
+    """The vectors and their chunk addresses, loaded once per process."""
+    if _dense_cache:
+        return _dense_cache
+    try:
+        import numpy as np
+        meta = json.load(open(os.path.join(DENSE_DIR, "meta.json"), encoding="utf-8"))
+        vecs = np.load(os.path.join(DENSE_DIR, "vectors.npy"))
+    except Exception as e:
+        log("dense index unavailable (%s); lexical only" % str(e)[:120])
+        _dense_cache["rows"] = None
+        return _dense_cache
+    if len(meta["rows"]) != len(vecs):
+        log("dense index is inconsistent (%d rows, %d vectors); ignoring it"
+            % (len(meta["rows"]), len(vecs)))
+        _dense_cache["rows"] = None
+        return _dense_cache
+    _dense_cache.update(rows=meta["rows"], vecs=vecs, model=meta.get("model"))
+    return _dense_cache
+
+
+def dense_search(question, top=DENSE_TOP):
+    """Chunks whose MEANING is close to the question.
+
+    This is the half lexical search cannot do. Both of the misses in real use
+    were vocabulary gaps - "электрощит" against a document saying
+    "электрощитовая", "მეორე კარები" against "დამატებითი" - where the right
+    passage shares the idea and almost none of the words.
+
+    The query is embedded by the same service that built the index. Mixing
+    vectors from two models, or two machines, silently produces nonsense
+    rather than an error, so the model name is recorded in the index and the
+    query path uses that endpoint alone.
+    """
+    if not DENSE_ENABLED:
+        return []
+    d = dense_load()
+    if not d.get("rows"):
+        return []
+    try:
+        import numpy as np
+        body = json.dumps({"model": EMBED_MODEL, "input": question}).encode()
+        req = urllib.request.Request(EMBED_URL, data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=EMBED_TIMEOUT) as r:
+            q = np.asarray(json.loads(r.read())["data"][0]["embedding"], dtype="float32")
+    except Exception as e:
+        # Dense search is an improvement, never a dependency: if cortex is
+        # unreachable the question is still answered lexically.
+        log("dense search unavailable (%s); lexical only" % str(e)[:120])
+        return []
+    # vectors are L2-normalised on both sides, so a dot product IS the cosine
+    sims = d["vecs"] @ q
+    idx = sims.argsort()[-top:][::-1]
+    return [(d["rows"][i]["doc"], d["rows"][i]["i"], float(sims[i])) for i in idx]
+
+
 # ---------------------------------------------------- query expansion (CLI)
+
+EMBED_URL = os.environ.get("ASK_EMBED_URL",
+                           "http://100.100.101.72:8081/v1/embeddings")
+EMBED_MODEL = os.environ.get("ASK_EMBED_MODEL", "bge-m3")
+EMBED_TIMEOUT = float(os.environ.get("ASK_EMBED_TIMEOUT", "60"))
 
 EXPAND_ENABLED = os.environ.get("ASK_EXPAND", "1") == "1"
 EXPAND_MODEL = os.environ.get("ASK_EXPAND_MODEL", "gemini-4-neon-low")
@@ -692,7 +856,37 @@ def engine_claude(sys_prompt, user_prompt):
     return _run(cmd, ENGINE_TIMEOUT)
 
 
-ENGINES = {"agy": engine_agy, "claude": engine_claude}
+def engine_cortex(sys_prompt, user_prompt):
+    """A local model on cortex, over an OpenAI-compatible endpoint.
+
+    Deliberately minimal request: reasoning_effort is left unset because
+    "medium" is rejected by this model, and max_tokens is generous because a
+    tight cap makes it truncate mid-thought and return nothing at all.
+
+    The response's `model` field reports a file path rather than the id we
+    asked for, so nothing here compares them - asserting that equality would
+    fail every call for no reason.
+    """
+    body = json.dumps({
+        "model": CORTEX_MODEL,
+        "max_tokens": CORTEX_MAX_TOKENS,
+        "messages": [{"role": "system", "content": sys_prompt},
+                     {"role": "user", "content": user_prompt}],
+    }).encode()
+    req = urllib.request.Request(
+        CORTEX_URL, data=body,
+        headers={"Content-Type": "application/json",
+                 # the endpoint wants a non-empty key but does not check it
+                 "Authorization": "Bearer local"})
+    with urllib.request.urlopen(req, timeout=CORTEX_TIMEOUT) as r:
+        data = json.loads(r.read())
+    text = (data["choices"][0]["message"].get("content") or "").strip()
+    if not text:
+        raise RuntimeError("cortex returned an empty message")
+    return text
+
+
+ENGINES = {"agy": engine_agy, "claude": engine_claude, "cortex": engine_cortex}
 
 
 def run_engine(sys_prompt, user_prompt):
@@ -822,6 +1016,17 @@ def cited_quotes(reply):
     return out
 
 
+SCRIPT_RANGES = (("cyrillic", "\u0400-\u04ff"),
+                 ("georgian", "\u10a0-\u10ff"),
+                 ("latin",    "A-Za-z"))
+
+
+def scripts_of(text):
+    """Which alphabets a piece of text is written in."""
+    return {name for name, rng in SCRIPT_RANGES
+            if re.search("[%s]" % rng, text)}
+
+
 def citation_is_relevant(question, reply):
     """Does the quoted clause actually talk about what was asked?
 
@@ -844,8 +1049,21 @@ def citation_is_relevant(question, reply):
     want = question_tokens(question)
     if not want:
         return True                      # nothing to match against
+
+    # A Georgian question answered from a Russian standard shares no words
+    # with it by construction - different alphabets - so this test cannot
+    # say anything about such a pair, and applying it anyway rejected a good
+    # Georgian answer that cited СП 1.13130 correctly. Judge only the quotes
+    # written in the question's own script; if none are, the three remaining
+    # guards (citation present, quote grounded in what was retrieved, clause
+    # number real) carry the answer on their own.
+    q_scripts = scripts_of(question)
+    comparable = [q for q in quotes if scripts_of(q) & q_scripts] if q_scripts else []
+    if not comparable:
+        return True
+
     got = set()
-    for q in quotes:
+    for q in comparable:
         got |= question_tokens(q)
     return bool(want & got)
 
@@ -883,6 +1101,25 @@ def quotes_are_grounded(reply, chunks):
     quotes = QUOTE_RE.findall(reply)
     if not quotes:
         return True, ""
+
+    # Document titles are data we hand the model, and it quotes them when
+    # naming a source: «Системы противопожарной защиты. Эвакуационные пути и
+    # выходы» is a document's name, not a claim about a clause. Those are not
+    # grounded in any chunk and never will be, so checking them rejected a
+    # sound answer. Every other quote is still checked.
+    titles = [" ".join(_norm_words(t)) for t in load_catalog()[1].values()]
+    titles = [t for t in titles if t]
+
+    def is_title(q):
+        # Either direction: the model may quote the whole title or the part
+        # of it after the designation ("СП 1.13130. <name>" -> "<name>").
+        qn = " ".join(_norm_words(q))
+        return bool(qn) and any(qn in t or t in qn for t in titles)
+
+    quotes = [q for q in quotes if not is_title(q)]
+    if not quotes:
+        return True, ""
+
     hay_words = []
     for _, ch in chunks:
         hay_words.extend(_norm_words(ch))
@@ -1284,7 +1521,7 @@ def main():
         more = f" (+{len(doc_ids)-5})" if len(doc_ids) > 5 else ""
         progress(f"📚 Смотрю: {names}{more}")
 
-    chunks = retrieve(doc_ids, terms)
+    chunks = fuse(question, retrieve(doc_ids, terms))
     log(f"retrieve {time.time()-t0:.1f}s: {len(chunks)} chunks")
     if not chunks:
         reply = ("По этим словам ничего не нашёл в документах. Попробуй "

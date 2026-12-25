@@ -35,7 +35,7 @@ for mode in MODES:
         full, docs = ask.route_lexical(q, metas)
         chunks = ask.retrieve(docs, variant(full, mode))
         rx = re.compile(pat, re.I)
-        found = any(rx.search(c) for _, c in chunks)
+        found = any(rx.search(c) for _, _i, c in chunks)
         hits += found
         marks.append(" Y" if found else " .")
     print("%-10s %s   %d/%d" % (mode, "  ".join(marks), hits, len(CASES)))
